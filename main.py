@@ -1,3 +1,4 @@
+import os
 import time
 from collections import defaultdict
 
@@ -8,12 +9,25 @@ from omegaconf import DictConfig
 from src import utils
 
 
+def _ensure_dir(path):
+    if not os.path.exists(path):
+        os.makedirs(path, exist_ok=True)
+
+
 def train(opt, model, optimizer):
     start_time = time.time()
     train_loader = utils.get_data(opt, "train")
     num_steps_per_epoch = len(train_loader)
 
+    # Prepare checkpoint directory (Hydra's run dir is already unique)
+    ckpt_dir = os.path.join("checkpoints")
+    _ensure_dir(ckpt_dir)
+
     for epoch in range(opt.training.epochs):
+        # let the model know the current epoch (for λ-annealing)
+        if hasattr(model, "set_epoch"):
+            model.set_epoch(epoch)
+
         train_results = defaultdict(float)
         optimizer = utils.update_learning_rate(optimizer, opt, epoch)
 
@@ -34,8 +48,12 @@ def train(opt, model, optimizer):
         utils.print_results("train", time.time() - start_time, train_results, epoch)
         start_time = time.time()
 
+        # Save model state each epoch so the latest activations can be sonified.
+        ckpt_path = os.path.join(ckpt_dir, f"model_epoch_{epoch:04d}.pt")
+        torch.save(model.state_dict(), ckpt_path)
+
         # Validate.
-        if epoch % opt.training.val_idx == 0 and opt.training.val_idx != -1:
+        if opt.training.val_idx != -1 and epoch % opt.training.val_idx == 0:
             validate_or_test(opt, model, "val", epoch=epoch)
 
     return model

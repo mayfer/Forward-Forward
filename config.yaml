@@ -1,10 +1,9 @@
 seed: 42
-device: "cuda"  # cpu or cuda
+device: "cpu"  # cpu or cuda
 
 input:
   path: datasets
   batch_size: 100
-
 
 model:
   peer_normalization: 0.03
@@ -13,6 +12,30 @@ model:
   hidden_dim: 1000
   num_layers: 3
 
+  # ---- Harmonic goodness settings ----
+  harmonic:
+    # Frequency grid used for all hidden layers (log-frequency, in Hz)
+    f_min_hz: 110.0        # ~A2
+    f_max_hz: 3520.0       # ~A7
+    num_f0: 64             # number of candidate fundamentals to consider
+    harmonics_K: 8         # number of harmonics in the soft comb
+    comb_sigma_cents: 150  # Gaussian width for comb peaks (in cents)
+    max_lag_octaves: 1.5   # how far autocorrelation lags go (in octaves)
+    consonant_ratios: [1.0, 1.25, 1.3333333, 1.5, 1.6666667, 2.0]  # 1/1, 5/4, 4/3, 3/2, 5/3, 2/1
+    consonance_sigma_cents: 60  # width of consonance bumps (in cents)
+
+    # Base weights/scales for BCE(logit = beta * (G - theta))
+    roughness_weight: 0.0  # start at 0 to avoid early collapse; anneal via schedule below
+    beta: 1.0
+    theta: 0.0
+
+    # Roughness annealing schedule (automatically adjusts λ over epochs)
+    roughness_anneal:
+      enable: true
+      start_epoch: 5     # λ=0 until this epoch (inclusive of earlier epochs)
+      end_epoch: 30      # reach max_weight by this epoch
+      max_weight: 0.1    # target λ at end of schedule
+      schedule: "exp"    # "linear" or "exp"
 
 training:
   epochs: 100
@@ -26,7 +49,6 @@ training:
 
   val_idx: -1  # -1: validate only once training has finished; n: validate every n epochs.
   final_test: False  # Set to true to evaluate performance on test-set.
-
 
 hydra:
   run:
