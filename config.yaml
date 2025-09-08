@@ -1,10 +1,9 @@
 seed: 42
-device: "cuda"  # cpu or cuda
+device: "cpu"  # cpu or cuda
 
 input:
   path: datasets
   batch_size: 100
-
 
 model:
   peer_normalization: 0.03
@@ -13,6 +12,35 @@ model:
   hidden_dim: 1000
   num_layers: 3
 
+  # Phase 1: enable a harmonic "goodness" objective on a single latent layer.
+  harmonic:
+    enabled: true          # Set false to revert to vanilla FF everywhere.
+    layer_idx: 1           # Recommended first target layer (0-based). Classifier consumes idx >= 1.
+
+    # Comb (periodicity / harmonicity):
+    num_f0_bins: 64        # Candidates for fundamental along the latent "axis".
+    K: 8                   # Number of harmonics in the comb (k = 1..K).
+    sigma_bins: 1.5        # Gaussian width (in latent-bin units) around each k*f0 line in the comb.
+    alpha_softmax: 2.0     # Temperature for softmax over f0 (higher -> peakier).
+    comb_normalize: true   # Normalize comb response by total activation to remove scale incentives.
+
+    # Roughness / dissonance penalty (octave-wrapped pairwise structure):
+    coarse_bins: 125       # Fold latent units into this many bins modulo "octave"; 125 divides 1000 cleanly.
+    interval_sigma: 0.08   # Width of consonance peaks (in wrapped log2 units, [0, 0.5]).
+    consonant_intervals: [0.0, 0.2630344058337938, 0.32192809488736235, 0.4150374992788438]  # 1:1, 6:5, 5:4, 4:3
+    interval_weights:   [1.0, 0.55, 0.6, 0.8]
+    roughness_weight: 0.2  # Target λ (we'll ramp up to this).
+    roughness_normalize: true  # Use (a^T D a)/(a^T a) to avoid "just shrink to zero".
+
+    # BCE logit shaping:
+    beta: 5.0              # Stronger scale so BCE competes with regularizers.
+    theta: 0.0             # Bias/threshold.
+    center_logits: true    # Subtract batch mean(score) before scaling — avoids trivial centering.
+
+    # Safety rails / schedules:
+    aux_energy_bce_weight: 0.2  # Mix in a small vanilla FF BCE on this layer to prevent dead activations.
+    warmup_epochs: 3            # First N epochs: λ=0 (no roughness term).
+    ramp_epochs: 7              # Then ramp λ linearly over these epochs to roughness_weight.
 
 training:
   epochs: 100
@@ -26,7 +54,6 @@ training:
 
   val_idx: -1  # -1: validate only once training has finished; n: validate every n epochs.
   final_test: False  # Set to true to evaluate performance on test-set.
-
 
 hydra:
   run:

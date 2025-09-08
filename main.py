@@ -14,6 +14,10 @@ def train(opt, model, optimizer):
     num_steps_per_epoch = len(train_loader)
 
     for epoch in range(opt.training.epochs):
+        # Expose epoch to the model (for harmonic warmup/ramp scheduling).
+        if hasattr(model, "set_epoch"):
+            model.set_epoch(epoch)
+
         train_results = defaultdict(float)
         optimizer = utils.update_learning_rate(optimizer, opt, epoch)
 
