@@ -40,33 +40,50 @@ class FF_model(torch.nn.Module):
         )
         self.classification_loss = nn.CrossEntropyLoss()
 
-        # Harmonic goodness configuration (Phase 1).
+        # Harmonic goodness configuration.
         self.harm_cfg = getattr(self.opt.model, "harmonic", None)
         self.harmonic_enabled = bool(self.harm_cfg.enabled) if self.harm_cfg is not None else False
         self._epoch = 0  # updated each epoch by main.train()
 
         if self.harmonic_enabled:
-            # Validate/prepare configuration.
+            # Target layer for harmonic objective.
             self.harm_layer_idx = int(self.harm_cfg.layer_idx)
             assert 0 <= self.harm_layer_idx < self.opt.model.num_layers, "harmonic.layer_idx out of range"
             n_units = self.num_channels[self.harm_layer_idx]
 
-            # --- Precompute harmonic comb templates T[f0, i] ---
-            # f0 candidates placed with a safe margin so k*f0 stays in-bounds for most k.
+            # ---- OPTIONAL learned harmonic axis (backward-compatible defaults) ----
+            proj_cfg = getattr(self.harm_cfg, "project", None)
+            self.harm_project_enabled = bool(getattr(proj_cfg, "enabled", False)) if proj_cfg is not None else False
+
+            # Axis size used by harmonic losses (comb & roughness).
+            self.harm_axis_bins = int(getattr(proj_cfg, "axis_bins", n_units)) if self.harm_project_enabled else n_units
+
+            # Default values even if project is disabled (avoid AttributeError)
+            self.harm_sigma_proj = float(getattr(proj_cfg, "sigma_proj_bins", 1.0)) if self.harm_project_enabled else 1.0
+            self.harm_coord_uniform_weight = float(getattr(proj_cfg, "coord_uniform_weight", 0.0)) if self.harm_project_enabled else 0.0
+            self.harm_smoothness_weight = float(getattr(proj_cfg, "smoothness_weight", 0.0)) if self.harm_project_enabled else 0.0
+            self.harm_monotonic = bool(getattr(proj_cfg, "monotonic", False)) if self.harm_project_enabled else False
+
+            # If project is enabled: learn monotonic unit coordinates via positive deltas + cumsum.
+            if self.harm_project_enabled:
+                init_delta = torch.full((n_units,), 0.01, dtype=torch.float32)
+                self.harm_pos_delta = nn.Parameter(init_delta)
+
+            # Comb templates on the (possibly learned) axis.
             margin = max(2, int(math.ceil(math.log2(max(2, int(self.harm_cfg.K)))))) + 1
             f0_pos = torch.linspace(
-                margin, max(margin, n_units - 1 - margin), steps=int(self.harm_cfg.num_f0_bins)
+                margin, max(margin, self.harm_axis_bins - 1 - margin), steps=int(self.harm_cfg.num_f0_bins)
             )
             T = self._build_comb_templates(
-                n_units=n_units,
+                n_axis=self.harm_axis_bins,
                 f0_positions=f0_pos,
                 K=int(self.harm_cfg.K),
                 sigma_bins=float(self.harm_cfg.sigma_bins),
             )
             self.register_buffer("harm_f0_positions", f0_pos)
-            self.register_buffer("harm_comb_templates", T)  # [num_f0, n_units]
+            self.register_buffer("harm_comb_templates", T)  # [num_f0, axis_bins]
 
-            # --- Precompute roughness (consonance-based) matrix on octave classes ---
+            # Roughness matrix on octave classes.
             P = int(self.harm_cfg.coarse_bins)
             interval_mus = torch.tensor(self.harm_cfg.consonant_intervals, dtype=torch.float32)
             interval_wts = torch.tensor(self.harm_cfg.interval_weights, dtype=torch.float32)
@@ -79,6 +96,11 @@ class FF_model(torch.nn.Module):
             )
             self.harm_coarse_bins = P
             self.register_buffer("harm_roughness_D", D)  # [P, P]
+
+            # Extra alignment terms (defaults safe if project disabled).
+            self.harm_alpha_frac = float(getattr(proj_cfg, "alpha_frac", 10.0)) if proj_cfg is not None else 10.0
+            self.harm_comb_fraction_weight = float(getattr(proj_cfg, "comb_fraction_weight", 0.0)) if proj_cfg is not None else 0.0
+            self.harm_entropy_weight = float(getattr(proj_cfg, "entropy_weight", 0.0)) if proj_cfg is not None else 0.0
 
         # Initialize weights.
         self._init_weights()
@@ -126,22 +148,22 @@ class FF_model(torch.nn.Module):
             ).item()
         return ff_loss, ff_accuracy
 
-    # ---------- Harmonicity + Roughness (Phase 1) ----------
+    # ---------- Harmonic axis + Harmonicity/Roughness ----------
+
     @staticmethod
-    def _build_comb_templates(n_units, f0_positions, K, sigma_bins):
+    def _build_comb_templates(n_axis, f0_positions, K, sigma_bins):
         """
-        Build soft harmonic comb templates T[f0, i] where bins i=0..n_units-1 approximate log2-frequency indices.
-        For a given f0 position (in bin units), target harmonic peaks are at i ≈ f0 + log2(k), k=1..K, with Gaussian blur.
+        Build soft harmonic comb templates T[f0, f] on the axis f=0..n_axis-1 (log2-frequency-like indices).
+        For a given f0 position (in axis-bin units), target harmonic peaks at f ≈ f0 + log2(k), k=1..K, with Gaussian blur.
         """
         device = f0_positions.device
-        i_axis = torch.arange(n_units, device=device, dtype=torch.float32)  # [n_units]
+        f_axis = torch.arange(n_axis, device=device, dtype=torch.float32)  # [n_axis]
         log2_k = torch.tensor([math.log2(k) for k in range(1, K + 1)], device=device)  # [K]
 
         centers = f0_positions[:, None] + log2_k[None, :]  # [num_f0, K]
-        d = i_axis[None, None, :] - centers[:, :, None]    # [num_f0, K, n_units]
-        T = torch.exp(-0.5 * (d / sigma_bins) ** 2).sum(dim=1)  # [num_f0, n_units]
-        # Normalize each template to unit sum to keep scale modest.
-        T = T / (T.sum(dim=1, keepdim=True) + 1e-8)
+        d = f_axis[None, None, :] - centers[:, :, None]    # [num_f0, K, n_axis]
+        T = torch.exp(-0.5 * (d / sigma_bins) ** 2).sum(dim=1)  # [num_f0, n_axis]
+        T = T / (T.sum(dim=1, keepdim=True) + 1e-8)  # normalized templates
         return T
 
     @staticmethod
@@ -173,6 +195,38 @@ class FF_model(torch.nn.Module):
         D = torch.clamp(D, min=0.0)
         return D
 
+    # --- Learned harmonic axis helpers ---
+
+    def _harm_positions(self, device):
+        """
+        Return monotonic coordinates u[i] in [0, harm_axis_bins-1] for units at the harmonic layer.
+        If learned-axis is disabled, return a linear identity grid matching unit indices.
+        """
+        n_units = self.num_channels[self.harm_layer_idx]
+        axis_bins = self.harm_axis_bins
+        if not self.harm_project_enabled:
+            return torch.linspace(0, axis_bins - 1, steps=n_units, device=device)
+        # learned monotonic coordinates via positive deltas + cumsum
+        delta = F.softplus(self.harm_pos_delta) + 1e-6  # strictly positive
+        cum = torch.cumsum(delta, dim=0)  # increasing
+        u = (cum - cum.min()) / (cum.max() - cum.min() + 1e-8) * (axis_bins - 1)
+        return u.to(device)
+
+    def _project_to_axis(self, a, u):
+        """
+        Project unit amplitudes 'a' [B, N] onto axis bins [B, F] using Gaussian bumps centered at u[i].
+        If learned-axis is disabled, this reduces to a smooth identity-ish histogram (sigma=1).
+        """
+        B, N = a.shape
+        Fbins = self.harm_axis_bins
+        device = a.device
+        f_axis = torch.arange(Fbins, device=device, dtype=torch.float32)  # [F]
+        sigma = self.harm_sigma_proj  # always defined (default 1.0)
+        d = f_axis[None, :] - u[:, None]  # [N, F]
+        K = torch.exp(-0.5 * (d / sigma) ** 2)  # [N, F]
+        a_proj = torch.matmul(a, K)  # [B, F]
+        return a_proj
+
     def _effective_lambda(self):
         """Warmup (λ=0) and ramp λ linearly up to target roughness_weight."""
         if not self.harmonic_enabled:
@@ -190,80 +244,113 @@ class FF_model(torch.nn.Module):
 
     def _calc_harmonic_ff_loss(self, z, labels):
         """
-        BCE-with-logits on a composite score:
-          score = E_{p(f0)}[ comb_response(f0) ]  -  λ_eff * Roughness,
-        with:
-          comb_response normalized by total activation (scale-free),
-          Roughness normalized by energy (scale-free),
-          optional centering of logits, and small auxiliary energy-BCE to prevent collapse.
+        BCE-with-logits on a composite score over the projected harmonic axis.
+        All attributes have safe defaults so this works even if 'project' is absent.
         """
         assert self.harmonic_enabled, "Harmonic loss called but not enabled."
 
-        # Nonnegative amplitudes from post-activation (ReLU forward).
-        a = z  # [B, n_units] (>=0)
+        device = z.device
+        a_units = z  # [B, N] >= 0
 
-        # --- Comb response (scale-free) ---
-        # Raw response r = a @ T^T ; optionally normalize by total activation.
-        r_raw = torch.matmul(a, self.harm_comb_templates.t())  # [B, num_f0]
+        # --- Project to harmonic axis ---
+        u = self._harm_positions(device)               # [N]
+        a_proj = self._project_to_axis(a_units, u)     # [B, F]
+        energy_proj = a_proj.sum(dim=1, keepdim=True) + 1e-8  # [B,1]
+
+        # --- Comb response on axis ---
+        r_raw = torch.matmul(a_proj, self.harm_comb_templates.t())  # [B, num_f0]
         if bool(self.harm_cfg.comb_normalize):
-            denom = a.sum(dim=1, keepdim=True) + 1e-8
-            r = r_raw / denom
+            r = r_raw / energy_proj
         else:
             r = r_raw
 
         alpha = float(self.harm_cfg.alpha_softmax)
-        p = torch.softmax(alpha * r, dim=1)                # [B, num_f0]
-        G_harm = torch.sum(p * r, dim=1)                   # [B]
+        p = torch.softmax(alpha * r, dim=1)              # [B, num_f0]
+        G_harm = torch.sum(p * r, dim=1)                 # [B]
 
-        # --- Roughness (scale-free) on octave-classes ---
+        # Comb fraction / entropy (safe defaults if weights 0)
+        if self.harm_comb_fraction_weight > 0.0:
+            p_frac = torch.softmax(self.harm_alpha_frac * r, dim=1)
+            comb_frac = torch.sum(p_frac * (r_raw / energy_proj), dim=1)  # [B]
+        else:
+            comb_frac = torch.zeros_like(G_harm)
+
+        if self.harm_entropy_weight > 0.0:
+            p_safe = torch.clamp(p, min=1e-8)
+            H = -torch.sum(p_safe * torch.log(p_safe), dim=1)             # [B]
+        else:
+            H = torch.zeros_like(G_harm)
+
+        # --- Roughness / dissonance penalty on octave-classes ---
         P = self.harm_coarse_bins
-        B, N = a.shape
-        remainder = (P - (N % P)) % P
-        a_pad = F.pad(a, (0, remainder), mode="constant", value=0.0) if remainder else a
-        G = a_pad.shape[1] // P
-        a_coarse = a_pad.view(B, G, P).sum(dim=1)          # [B, P]
-
-        Dy = torch.matmul(a_coarse, self.harm_roughness_D) # [B, P]
-        rough_raw = torch.sum(a_coarse * Dy, dim=1)        # [B]
+        B, Fbins = a_proj.shape
+        remainder = (P - (Fbins % P)) % P
+        a_pad = F.pad(a_proj, (0, remainder), mode="constant", value=0.0) if remainder else a_proj
+        Gp = a_pad.shape[1] // P
+        a_coarse = a_pad.view(B, Gp, P).sum(dim=1)      # [B, P]
+        Dy = torch.matmul(a_coarse, self.harm_roughness_D)  # [B, P]
+        rough_raw = torch.sum(a_coarse * Dy, dim=1)     # [B]
         if bool(self.harm_cfg.roughness_normalize):
-            energy = torch.sum(a_coarse * a_coarse, dim=1) + 1e-8
-            Rough = rough_raw / energy
+            e2 = torch.sum(a_coarse * a_coarse, dim=1) + 1e-8
+            Rough = rough_raw / e2
         else:
             Rough = rough_raw
 
-        lam_eff = self._effective_lambda()
-        score = G_harm - lam_eff * Rough                   # [B]
+        # --- Local smoothness on the axis (only if weight > 0) ---
+        if self.harm_smoothness_weight > 0.0:
+            dif = a_proj[:, 1:] - a_proj[:, :-1]        # [B, F-1]
+            L_smooth = torch.mean(dif ** 2, dim=1) / (torch.mean(a_proj ** 2, dim=1) + 1e-8)  # [B]
+        else:
+            L_smooth = torch.zeros_like(G_harm)
 
-        # Centering (helps avoid "both sides hover at 0" traps).
+        # --- Coordinate uniformity (only if project enabled & weight > 0) ---
+        if self.harm_project_enabled and self.harm_coord_uniform_weight > 0.0:
+            du = u[1:] - u[:-1]
+            target = (self.harm_axis_bins - 1) / (self.num_channels[self.harm_layer_idx] - 1)
+            L_uniform = torch.mean((du - target) ** 2)
+        else:
+            L_uniform = torch.tensor(0.0, device=device)
+
+        lam_eff = self._effective_lambda()
+        score = (
+            G_harm
+            + self.harm_comb_fraction_weight * comb_frac
+            - lam_eff * Rough
+            - self.harm_smoothness_weight * L_smooth
+            - self.harm_entropy_weight * H
+        )  # [B]
+
         if bool(self.harm_cfg.center_logits):
             score = score - score.mean()
 
         beta = float(self.harm_cfg.beta)
         theta = float(self.harm_cfg.theta)
-        logits = beta * (score - theta)                    # [B]
+        logits = beta * (score - theta)                  # [B]
 
-        # Primary harmonic BCE
+        # Primary harmonic BCE + (optional) coordinate uniformity regularizer.
         ff_harm = self.ff_loss(logits, labels.float())
-
-        # Auxiliary vanilla energy-based BCE on THIS layer (prevents dead activations)
-        aux_w = float(self.harm_cfg.aux_energy_bce_weight)
-        if aux_w > 0.0:
-            ss = torch.sum(z ** 2, dim=-1)
-            logits_energy = ss - z.shape[1]
-            ff_aux = self.ff_loss(logits_energy, labels.float())
-            ff_total = ff_harm + aux_w * ff_aux
-        else:
-            ff_total = ff_harm
+        ff_total = ff_harm + self.harm_coord_uniform_weight * L_uniform
 
         with torch.no_grad():
             ff_accuracy = (
                 torch.sum((torch.sigmoid(logits) > 0.5) == labels) / z.shape[0]
             ).item()
 
-        # Log scalars (means over batch)
-        harm_mean = G_harm.mean()
-        rough_mean = Rough.mean()
-        return ff_total, ff_accuracy, harm_mean, rough_mean, lam_eff
+        # Scalars for logging (means over batch)
+        out = {
+            "ff_loss": ff_total,
+            "ff_accuracy": ff_accuracy,
+            "G_harm_mean": G_harm.mean(),
+            "Rough_mean": Rough.mean(),
+            "L_smooth_mean": L_smooth.mean(),
+            "comb_frac_mean": comb_frac.mean(),
+            "H_entropy_mean": H.mean(),
+            "lambda_eff": torch.tensor(lam_eff, device=device),
+            "coord_uniform": L_uniform.detach(),
+            "a_proj": a_proj.detach(),   # [B, F]
+            "u_positions": u.detach(),   # [N]
+        }
+        return out
 
     # ---------- /Harmonicity block ----------
 
@@ -292,13 +379,17 @@ class FF_model(torch.nn.Module):
                 scalar_outputs["Loss"] += self.opt.model.peer_normalization * peer_loss
 
             if self.harmonic_enabled and idx == self.harm_layer_idx:
-                ff_loss, ff_accuracy, harm_mean, rough_mean, lam_eff = self._calc_harmonic_ff_loss(z, posneg_labels)
-                scalar_outputs[f"loss_layer_{idx}"] = ff_loss
-                scalar_outputs[f"ff_accuracy_layer_{idx}"] = ff_accuracy
-                scalar_outputs[f"harmonicity_score_layer_{idx}"] = harm_mean
-                scalar_outputs[f"roughness_score_layer_{idx}"] = rough_mean
-                scalar_outputs[f"roughness_lambda_eff_layer_{idx}"] = torch.tensor(lam_eff, device=z.device)
-                scalar_outputs["Loss"] += ff_loss
+                harm_out = self._calc_harmonic_ff_loss(z, posneg_labels)
+                scalar_outputs[f"loss_layer_{idx}"] = harm_out["ff_loss"]
+                scalar_outputs[f"ff_accuracy_layer_{idx}"] = harm_out["ff_accuracy"]
+                scalar_outputs[f"harmonicity_score_layer_{idx}"] = harm_out["G_harm_mean"]
+                scalar_outputs[f"roughness_score_layer_{idx}"] = harm_out["Rough_mean"]
+                scalar_outputs[f"roughness_lambda_eff_layer_{idx}"] = harm_out["lambda_eff"]
+                scalar_outputs[f"smoothness_layer_{idx}"] = harm_out["L_smooth_mean"]
+                scalar_outputs[f"comb_fraction_layer_{idx}"] = harm_out["comb_frac_mean"]
+                scalar_outputs[f"entropy_p_f0_layer_{idx}"] = harm_out["H_entropy_mean"]
+                scalar_outputs[f"coord_uniform_layer_{idx}"] = harm_out["coord_uniform"]
+                scalar_outputs["Loss"] += harm_out["ff_loss"]
             else:
                 ff_loss, ff_accuracy = self._calc_ff_loss(z, posneg_labels)
                 scalar_outputs[f"loss_layer_{idx}"] = ff_loss

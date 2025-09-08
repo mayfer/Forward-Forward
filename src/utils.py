@@ -77,17 +77,31 @@ def seed_worker(worker_id):
     random.seed(worker_seed)
 
 
+def _resolve_data_root(opt):
+    """
+    Prefer Hydra's original working directory when available (i.e., when called from a @hydra.main app).
+    Fallback to the current working directory when running standalone scripts (e.g., activations.py).
+    """
+    try:
+        base = get_original_cwd()  # requires Hydra to be initialized
+    except Exception:
+        base = os.getcwd()
+    return os.path.join(base, opt.input.path)
+
+
 def get_MNIST_partition(opt, partition):
+    data_root = _resolve_data_root(opt)
+
     if partition in ["train", "val", "train_val"]:
         mnist = torchvision.datasets.MNIST(
-            os.path.join(get_original_cwd(), opt.input.path),
+            data_root,
             train=True,
             download=True,
             transform=torchvision.transforms.ToTensor(),
         )
     elif partition in ["test"]:
         mnist = torchvision.datasets.MNIST(
-            os.path.join(get_original_cwd(), opt.input.path),
+            data_root,
             train=False,
             download=True,
             transform=torchvision.transforms.ToTensor(),
@@ -99,7 +113,7 @@ def get_MNIST_partition(opt, partition):
         mnist = torch.utils.data.Subset(mnist, range(50000))
     elif partition == "val":
         mnist = torchvision.datasets.MNIST(
-            os.path.join(get_original_cwd(), opt.input.path),
+            data_root,
             train=True,
             download=True,
             transform=torchvision.transforms.ToTensor(),

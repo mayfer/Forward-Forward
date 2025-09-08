@@ -38,7 +38,7 @@ model:
     center_logits: true    # Subtract batch mean(score) before scaling — avoids trivial centering.
 
     # Safety rails / schedules:
-    aux_energy_bce_weight: 0.2  # Mix in a small vanilla FF BCE on this layer to prevent dead activations.
+    aux_energy_bce_weight: 0.0  # Mix in a small vanilla FF BCE on this layer to prevent dead activations.
     warmup_epochs: 3            # First N epochs: λ=0 (no roughness term).
     ramp_epochs: 7              # Then ramp λ linearly over these epochs to roughness_weight.
 

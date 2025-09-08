@@ -1,9 +1,10 @@
 import time
 from collections import defaultdict
+from pathlib import Path
 
 import hydra
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from src import utils
 
@@ -12,9 +13,10 @@ def train(opt, model, optimizer):
     start_time = time.time()
     train_loader = utils.get_data(opt, "train")
     num_steps_per_epoch = len(train_loader)
+    last_epoch_results = None
 
     for epoch in range(opt.training.epochs):
-        # Expose epoch to the model (for harmonic warmup/ramp scheduling).
+        # If the model exposes epoch (for any schedules), set it.
         if hasattr(model, "set_epoch"):
             model.set_epoch(epoch)
 
@@ -35,14 +37,15 @@ def train(opt, model, optimizer):
                 train_results, scalar_outputs, num_steps_per_epoch
             )
 
+        last_epoch_results = train_results  # keep the most recent aggregate
         utils.print_results("train", time.time() - start_time, train_results, epoch)
         start_time = time.time()
 
-        # Validate.
+        # Optional periodic val
         if epoch % opt.training.val_idx == 0 and opt.training.val_idx != -1:
-            validate_or_test(opt, model, "val", epoch=epoch)
+            _ = validate_or_test(opt, model, "val", epoch=epoch)
 
-    return model
+    return model, last_epoch_results
 
 
 def validate_or_test(opt, model, partition, epoch=None):
@@ -67,17 +70,58 @@ def validate_or_test(opt, model, partition, epoch=None):
 
     utils.print_results(partition, time.time() - test_time, test_results, epoch=epoch)
     model.train()
+    return test_results
+
+
+def _save_checkpoint(path: Path, model, optimizer, epoch: int, train_metrics=None, val_metrics=None, opt: DictConfig = None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "epoch": epoch,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "train_metrics": dict(train_metrics) if train_metrics is not None else None,
+        "val_metrics": dict(val_metrics) if val_metrics is not None else None,
+        "opt": OmegaConf.to_container(opt, resolve=True) if opt is not None else None,
+    }
+    torch.save(payload, str(path))
+    print(f"[info] Saved checkpoint to {path}")
 
 
 @hydra.main(config_path=".", config_name="config", version_base=None)
 def my_main(opt: DictConfig) -> None:
     opt = utils.parse_args(opt)
     model, optimizer = utils.get_model_and_optimizer(opt)
-    model = train(opt, model, optimizer)
-    validate_or_test(opt, model, "val")
+
+    # Train
+    model, last_train_metrics = train(opt, model, optimizer)
+
+    # Save "last" checkpoint right after training
+    ckpt_dir = Path("checkpoints")
+    _save_checkpoint(
+        ckpt_dir / "last.pt",
+        model,
+        optimizer,
+        epoch=opt.training.epochs - 1,
+        train_metrics=last_train_metrics,
+        opt=opt,
+    )
+
+    # Final validation (if you keep val_idx = -1, this is the only val)
+    val_metrics = validate_or_test(opt, model, "val")
+
+    # Save a separate checkpoint annotated with val metrics
+    _save_checkpoint(
+        ckpt_dir / "val.pt",
+        model,
+        optimizer,
+        epoch=opt.training.epochs - 1,
+        train_metrics=last_train_metrics,
+        val_metrics=val_metrics,
+        opt=opt,
+    )
 
     if opt.training.final_test:
-        validate_or_test(opt, model, "test")
+        _ = validate_or_test(opt, model, "test")
 
 
 if __name__ == "__main__":
