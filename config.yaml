@@ -1,5 +1,5 @@
 seed: 42
-device: "cuda"  # cpu or cuda
+device: "cpu"  # cpu or cuda
 
 input:
   path: datasets
@@ -12,6 +12,11 @@ model:
 
   hidden_dim: 1000
   num_layers: 3
+
+  # Harmonicity configuration
+  base_freq_hz: 20          # weight index 0 -> 20 Hz, 1 -> 21 Hz, ...
+  harmonic_topk: 64         # for FF loss: keep only top-K amplitudes per sample (<=0 to disable)
+  harmonic_alpha_init: 0.25 # initial alpha for energy penalty in H = S - alpha*E
 
 
 training:

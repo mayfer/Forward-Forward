@@ -168,3 +168,27 @@ def log_results(result_dict, scalar_outputs, num_steps):
         else:
             result_dict[key] += value.item() / num_steps
     return result_dict
+
+
+def save_checkpoint(opt, model, optimizer, epoch, metrics=None, out_dir="checkpoints"):
+    """
+    Save a training checkpoint after each epoch.
+
+    Contents:
+      - model_state_dict
+      - optimizer_state_dict
+      - epoch
+      - opt (serialized config)
+      - metrics (averaged training metrics for the epoch)
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    ckpt = {
+        "epoch": epoch,
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict(),
+        "opt": OmegaConf.to_container(opt, resolve=True),
+        "metrics": metrics if metrics is not None else {},
+    }
+    path = os.path.join(out_dir, f"epoch_{epoch:03d}.pt")
+    torch.save(ckpt, path)
+    print(f"[Checkpoint] Saved: {path}")

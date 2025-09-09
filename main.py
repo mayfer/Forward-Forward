@@ -1,5 +1,6 @@
 import time
 from collections import defaultdict
+import os
 
 import hydra
 import torch
@@ -12,6 +13,10 @@ def train(opt, model, optimizer):
     start_time = time.time()
     train_loader = utils.get_data(opt, "train")
     num_steps_per_epoch = len(train_loader)
+
+    # Ensure checkpoint directory exists (Hydra sets run dir to logs/)
+    ckpt_dir = os.path.join(os.getcwd(), "checkpoints")
+    os.makedirs(ckpt_dir, exist_ok=True)
 
     for epoch in range(opt.training.epochs):
         train_results = defaultdict(float)
@@ -33,6 +38,16 @@ def train(opt, model, optimizer):
 
         utils.print_results("train", time.time() - start_time, train_results, epoch)
         start_time = time.time()
+
+        # Save checkpoint at the end of each epoch
+        utils.save_checkpoint(
+            opt=opt,
+            model=model,
+            optimizer=optimizer,
+            epoch=epoch,
+            metrics=train_results,
+            out_dir=ckpt_dir,
+        )
 
         # Validate.
         if epoch % opt.training.val_idx == 0 and opt.training.val_idx != -1:

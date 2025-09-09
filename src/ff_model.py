@@ -2,6 +2,7 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from src import utils
 
@@ -15,6 +16,10 @@ class FF_model(torch.nn.Module):
         self.opt = opt
         self.num_channels = [self.opt.model.hidden_dim] * self.opt.model.num_layers
         self.act_fn = ReLU_full_grad()
+
+        # Frequency mapping: unit index i -> base_freq + i (Hz)
+        self.base_freq = getattr(self.opt.model, "base_freq_hz", 20)
+        self.harmonic_topk = int(getattr(self.opt.model, "harmonic_topk", -1))
 
         # Initialize the model.
         self.model = nn.ModuleList([nn.Linear(784, self.num_channels[0])])
@@ -38,6 +43,23 @@ class FF_model(torch.nn.Module):
             nn.Linear(channels_for_classification_loss, 10, bias=False)
         )
         self.classification_loss = nn.CrossEntropyLoss()
+
+        # Learnable per-layer affine to map "goodness" -> logits.
+        self.goodness_scale = nn.ParameterList(
+            [nn.Parameter(torch.tensor(1.0)) for _ in range(self.opt.model.num_layers)]
+        )
+        self.goodness_bias = nn.ParameterList(
+            [nn.Parameter(torch.tensor(0.0)) for _ in range(self.opt.model.num_layers)]
+        )
+        # Learnable per-layer energy penalty alpha >= 0 for amplitude-weighted harmonicity:
+        # H = cross_harmonic_affinity - alpha * total_energy
+        alpha_init = float(getattr(self.opt.model, "harmonic_alpha_init", 0.25))
+        self.goodness_alpha = nn.ParameterList(
+            [
+                nn.Parameter(torch.tensor(alpha_init, dtype=torch.float32))
+                for _ in range(self.opt.model.num_layers)
+            ]
+        )
 
         # Initialize weights.
         self._init_weights()
@@ -70,16 +92,102 @@ class FF_model(torch.nn.Module):
         peer_loss = (torch.mean(self.running_means[idx]) - self.running_means[idx]) ** 2
         return torch.mean(peer_loss)
 
-    def _calc_ff_loss(self, z, labels):
-        sum_of_squares = torch.sum(z ** 2, dim=-1)
+    def _calc_harmonic_affinity(self, z, base_freq=None):
+        """
+        Amplitude-weighted cross-harmonic affinity (no energy normalization).
+        Returns:
+          - S: cross-harmonic sum (promotes harmonic structure)
+          - E: total energy (penalizes loud dissonance when combined with alpha)
+        Optionally keeps only top-K amplitudes per sample (if configured) when
+        computing S/E to emphasize prominent partials.
+        """
+        if base_freq is None:
+            base_freq = self.base_freq
 
-        logits = sum_of_squares - z.shape[1]
+        # a >= 0 (post-ReLU)
+        a = z
+        B, C = a.shape
+        device = a.device
+        dtype = a.dtype
+
+        # Optional top-K mask for the loss computation only
+        if self.harmonic_topk is not None and self.harmonic_topk > 0 and self.harmonic_topk < C:
+            with torch.no_grad():
+                vals, idxs = torch.topk(a, k=self.harmonic_topk, dim=1)
+                mask = torch.zeros_like(a)
+                mask.scatter_(1, idxs, 1.0)
+            a_eff = a * mask
+        else:
+            a_eff = a
+
+        idx = torch.arange(C, device=device, dtype=torch.long)  # [C]
+
+        # Only cross-harmonic partners (exclude self-term m=1)
+        multipliers = torch.tensor([2, 3, 4, 5], device=device, dtype=torch.long)
+        m_weights = 1.0 / multipliers.to(dtype)
+
+        # Subharmonics
+        divisors = torch.tensor([2, 3], device=device, dtype=torch.long)
+        d_weights = 1.0 / divisors.to(dtype)
+
+        # Small detuning tolerance: gather [j-1, j, j+1] with triangular weights
+        detune_offsets = torch.tensor([-1, 0, 1], device=device, dtype=torch.long)
+        detune_w = torch.tensor([0.25, 0.5, 0.25], device=device, dtype=dtype)
+
+        partners_sum = torch.zeros(B, C, device=device, dtype=dtype)
+
+        # Multiples: j = m*i + (m-1)*base_freq
+        if multipliers.numel() > 0:
+            for m, w in zip(multipliers, m_weights):
+                j_center = m * idx + (m - 1) * base_freq  # [C]
+                for o, ow in zip(detune_offsets, detune_w):
+                    j = j_center + o
+                    valid = (j >= 0) & (j < C)
+                    if valid.any():
+                        j_clamped = torch.clamp(j, 0, C - 1)
+                        amp_j = a_eff.index_select(1, j_clamped)  # [B, C]
+                        valid_f = valid.to(dtype).unsqueeze(0)  # [1, C]
+                        partners_sum += (w * ow) * amp_j * valid_f
+
+        # Subharmonics: j ≈ (i + base_freq)/d - base_freq
+        if divisors.numel() > 0:
+            for d, w in zip(divisors, d_weights):
+                j_center = torch.round(
+                    ((idx.to(dtype) + base_freq) / d.to(dtype)) - base_freq
+                ).to(torch.long)
+                for o, ow in zip(detune_offsets, detune_w):
+                    j = j_center + o
+                    valid = (j >= 0) & (j < C)
+                    if valid.any():
+                        j_clamped = torch.clamp(j, 0, C - 1)
+                        amp_j = a_eff.index_select(1, j_clamped)  # [B, C]
+                        valid_f = valid.to(dtype).unsqueeze(0)  # [1, C]
+                        partners_sum += (w * ow) * amp_j * valid_f
+
+        # Cross-harmonic affinity and energy (both amplitude sensitive)
+        S = torch.sum(a_eff * partners_sum, dim=1)  # [B]
+        E = torch.sum(a_eff * a_eff, dim=1)         # [B]
+        return S, E
+
+    def _calc_ff_loss(self, layer_idx, z, labels):
+        """
+        Amplitude-sensitive "goodness":
+          H = cross_harmonic_affinity(z) - alpha[layer] * energy(z)
+        This encourages loud and harmonic patterns and penalizes loud, dissonant ones.
+        """
+        S, E = self._calc_harmonic_affinity(z)
+        alpha = F.softplus(self.goodness_alpha[layer_idx])  # >= 0
+        H = S - alpha * E  # [B]
+
+        scale = F.softplus(self.goodness_scale[layer_idx]) + 1e-3  # > 0
+        bias = self.goodness_bias[layer_idx]
+        logits = scale * H + bias
+
         ff_loss = self.ff_loss(logits, labels.float())
 
         with torch.no_grad():
             ff_accuracy = (
-                torch.sum((torch.sigmoid(logits) > 0.5) == labels)
-                / z.shape[0]
+                torch.sum((torch.sigmoid(logits) > 0.5) == labels) / z.shape[0]
             ).item()
         return ff_loss, ff_accuracy
 
@@ -99,19 +207,22 @@ class FF_model(torch.nn.Module):
 
         for idx, layer in enumerate(self.model):
             z = layer(z)
-            z = self.act_fn.apply(z)
+            z = self.act_fn.apply(z)  # ReLU; we use post-activation pre-norm for FF loss
 
             if self.opt.model.peer_normalization > 0:
                 peer_loss = self._calc_peer_normalization_loss(idx, z)
                 scalar_outputs["Peer Normalization"] += peer_loss
                 scalar_outputs["Loss"] += self.opt.model.peer_normalization * peer_loss
 
-            ff_loss, ff_accuracy = self._calc_ff_loss(z, posneg_labels)
+            ff_loss, ff_accuracy = self._calc_ff_loss(idx, z, posneg_labels)
             scalar_outputs[f"loss_layer_{idx}"] = ff_loss
             scalar_outputs[f"ff_accuracy_layer_{idx}"] = ff_accuracy
             scalar_outputs["Loss"] += ff_loss
+
+            # Detach to stop gradients to earlier layers, as in FF training.
             z = z.detach()
 
+            # Normalize for the next layer's input
             z = self._layer_norm(z)
 
         scalar_outputs = self.forward_downstream_classification_model(
@@ -138,6 +249,7 @@ class FF_model(torch.nn.Module):
             for idx, layer in enumerate(self.model):
                 z = layer(z)
                 z = self.act_fn.apply(z)
+                # Use normalized activations for the downstream classifier pathway
                 z = self._layer_norm(z)
 
                 if idx >= 1:
@@ -159,12 +271,21 @@ class FF_model(torch.nn.Module):
 
 
 class ReLU_full_grad(torch.autograd.Function):
-    """ ReLU activation function that passes through the gradient irrespective of its input value. """
+    """
+    Standard ReLU behavior (mask gradient for negative inputs).
+
+    Rationale:
+    - Sparse, non-negative activations are better interpretable as "amplitude spectra".
+    - Masked gradients encourage sparser, more tonal patterns than passing gradients through negatives.
+    """
 
     @staticmethod
     def forward(ctx, input):
+        ctx.save_for_backward(input)
         return input.clamp(min=0)
 
     @staticmethod
     def backward(ctx, grad_output):
-        return grad_output.clone()
+        (inp,) = ctx.saved_tensors
+        mask = (inp > 0).to(grad_output.dtype)
+        return grad_output * mask

@@ -1,60 +1,77 @@
-# Reimplementation of the Forward-Forward Algorithm
+# Forward-Forward MNIST with Harmonicity and Audio Activations
 
-This is a reimplementation of Geoffrey Hinton's Forward-Forward Algorithm in Python/Pytorch.
+This repository implements a Forward-Forward (FF) model on MNIST and includes:
+- A harmonicity-based goodness signal in the FF objective.
+- Epoch-by-epoch checkpoint saving during training.
+- A standalone tool to synthesize and play audio directly from hidden-layer activations for any input image.
 
-&rarr; [Original Paper](https://arxiv.org/abs/2212.13345)
+## Setup
 
-&rarr; [Official Matlab Implementation](https://www.cs.toronto.edu/~hinton/)
+Create a conda environment and install dependencies:
 
-This code covers the experiments described in section 3.3 ("A simple supervised example of FF") of the paper and 
-achieves roughly the same performance as the official Matlab implementation (see Results section).
-
-
-## The Forward-Forward Algorithm
-
-The Forward-Forward algorithm is a method for training deep neural networks in a more biologically plausible manner.
-Instead of sharing gradients between layers, it trains each layer based on local losses. 
-
-To implement these local losses, the network performs two forward passes:
-The first forward pass is on positive samples, which are representative of the "real" data. 
-For these samples, the network is trained to maximize the "goodness" for each of its layers. 
-In the second forward pass, the network is fed negative samples, 
-which are data perturbations that do not conform to the true data distribution. 
-For these samples, the network is trained to minimize the "goodness".
-
-The goodness can be evaluated in several ways, such as by taking the sum of the squared activities of a layer.
-
-<img src="images/ForwardForward.jpeg" alt="The Forward-Forward Algorithm" width="600"/>
-
-The image above depicts the training of a network with the Forward-Forward algorithm as implemented in this repository. 
-Here, the positive and negative samples are created by adding a one-hot encoding of the correct or incorrect label 
-to the first ten pixels of the image.
-
-
-## How to Use
-
-### Setup
-- Install [conda](https://www.anaconda.com/products/distribution)
-- Adjust the ```setup_conda_env.sh``` script to your needs (e.g. by setting the right CUDA version)
-- Run the setup script:
-```bash
-bash setup_conda_env.sh
+```
+conda env create -f environment.yml
+conda activate ff-audio
 ```
 
+Alternatively, install via pip (CPU only example):
 
-### Run Experiments
-- Run the training and evaluation with forward-forward:
-```bash
-source activate FF
-python -m main
+```
+pip install torch torchvision hydra-core omegaconf numpy pillow simpleaudio
 ```
 
+## Data
 
-## Results
-Comparison of the results for different implementations of the Forward-Forward algorithm:
+MNIST is automatically downloaded to `datasets/` by torchvision.
 
-| | Test Error (%) |
-| --- | -- |
-| Paper | 1.36 |
-| Official Matlab Implementation | 1.47 |
-| This Repo | 1.45 |
+## Train
+
+```
+python main.py
+```
+
+The training run directory is managed by Hydra (default: `logs/`). Checkpoints are saved after every epoch into `logs/checkpoints/` for that run, e.g.:
+
+```
+logs/checkpoints/epoch_000.pt
+logs/checkpoints/epoch_001.pt
+...
+```
+
+You can adjust configuration via `config.yaml` (e.g., device, learning rates, etc.).
+
+## Validate / Test
+
+Validation is invoked during training based on `training.val_idx`. You can also test after training via:
+
+```
+python main.py training.final_test=True
+```
+
+## Audio from Activations
+
+The `activations.py` script loads a checkpoint and an image, runs it through the model to obtain hidden-layer activations, and synthesizes audio where:
+- Weight index 0 -> 20 Hz, 1 -> 21 Hz, etc.
+- ReLU activation at each index is the amplitude at that frequency.
+- Output audio is amplitude-compressed and normalized to avoid clipping.
+
+Usage:
+
+```
+python activations.py \
+  --checkpoint logs/checkpoints/epoch_099.pt \
+  --image path/to/your_image.png \
+  --layer 2 \
+  --duration 2.0 \
+  --samplerate 44100
+```
+
+Notes:
+- The image will be converted to grayscale and resized to 28x28.
+- The script embeds a uniform label in the top-left 10 pixels of the first row, mirroring the model’s neutral input convention.
+- A WAV file is saved next to the checkpoint under `logs/checkpoints/audio/`, with a filename indicating the image, checkpoint, and layer used.
+- Audio is played automatically using `simpleaudio`. Disable playback with `--no-play`.
+
+## Acknowledgments
+
+This project uses PyTorch, Hydra, and torchvision. See LICENSE for details.
